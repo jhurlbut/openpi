@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.square_peg_policy as square_peg_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -450,6 +451,47 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotSquarePegDataConfig(DataConfigFactory):
+    """
+    Data config for the square_peg dataset with two camera views.
+    """
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Repack transform to match the square_peg dataset structure
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation.images.follower_cam": "observation.images.follower_cam",
+                        "observation.images.observer_cam": "observation.images.observer_cam",
+                        "observation.state": "observation.state",
+                        "action": "action",
+                        "task": "task",
+                    }
+                )
+            ]
+        )
+
+        # Data transforms using our custom square_peg policy
+        data_transforms = _transforms.Group(
+            inputs=[square_peg_policy.SquarePegInputs(model_type=model_config.model_type)],
+            outputs=[square_peg_policy.SquarePegOutputs()],
+        )
+
+        # Model transforms
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),
         )
 
 
@@ -920,6 +962,73 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         num_train_steps=20_000,
+    ),
+    #
+    # Custom Square Peg fine-tuning config
+    #
+    TrainConfig(
+        name="pi05_square_peg",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=15,
+            # Keep default action_dim to match pre-trained model
+        ),
+        data=LeRobotSquarePegDataConfig(
+            repo_id="Jamesbass/square_peg",
+            assets=AssetsConfig(
+                # Use Pi-0.5 base model norm stats
+                assets_dir="gs://openpi-assets/checkpoints/pi05_base/assets",
+                asset_id="droid",  # Using droid norm stats as baseline
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=5e-5,  # Lower LR for fine-tuning
+            decay_steps=20_000,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        num_train_steps=20_000,
+        batch_size=2,  # Ultra-minimal batch size to fit in GPU memory
+        save_interval=1000,
+        wandb_enabled=True,
+    ),
+    TrainConfig(
+        name="pi05_square_peg_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=15,
+            # Enable LoRA for both vision-language model and action expert
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotSquarePegDataConfig(
+            repo_id="Jamesbass/square_peg",
+            assets=AssetsConfig(
+                assets_dir="gs://openpi-assets/checkpoints/pi05_base/assets",
+                asset_id="droid",
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        # Configure freeze filter to only train LoRA parameters
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=1e-4,  # Higher LR for LoRA fine-tuning
+            decay_steps=10_000,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        # Disable EMA to save memory with LoRA
+        ema_decay=None,
+        num_train_steps=10_000,
+        batch_size=8,  # Can use larger batch size with LoRA
+        save_interval=500,
+        wandb_enabled=True,
     ),
     #
     # Debugging configs.
